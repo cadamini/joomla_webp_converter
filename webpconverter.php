@@ -20,155 +20,170 @@ class PlgSystemWebpconverter extends CMSPlugin
 {
     private $cacheDir = 'images/webp_cache';
 
-    /**
-     * Handles administrative actions (like cache clearing) early in the execution cycle.
-     */
+    // --- JOOMLA HOOKS ---
+
     public function onAfterInitialise()
     {
         $app = Factory::getApplication();
-        if (!$app->isClient('administrator')) {
-            return;
-        }
+        if (!$app->isClient('administrator')) return;
 
-        $input = $app->input;
-        if ($input->get('clearWebp') === '1') {
+        if ($app->input->get('clearWebp') === '1') {
             $count = $this->clearWebpFiles();
             $app->enqueueMessage("Deep Clean abgeschlossen: $count WebP-Dateien entfernt.", 'message');
             $app->redirect('index.php?option=com_plugins&view=plugins');
         }
     }
 
-    /**
-     * Checks requirements and displays stats in the backend.
-     */
-    public function onAfterDispatch() 
-    {
-        $app = Factory::getApplication();
-        if (!$app->isClient('administrator')) {
-            return;
-        }
-
-        if (!extension_loaded('gd') || !function_exists('imagewebp')) {
-            $app->enqueueMessage('<strong>WebP Converter:</strong> GD Library Support fehlt.', 'warning');
-        }
-
-        if ($app->input->get('option') === 'com_plugins' && !$app->input->get('task')) {
-            $this->displayStats();
-        }
-    }
-
-    /**
-     * The main conversion logic that intercepts the page HTML.
-     */
     public function onAfterRender() 
     {
         $app = Factory::getApplication();
-        if ($app->isClient('administrator') || $app->isClient('cli')) {
-            return;
-        }
+        if ($app->isClient('administrator') || $app->isClient('cli')) return;
 
         $body = $app->getBody();
-        if (empty($body)) {
-            return;
-        }
+        if (empty($body)) return;
 
-        $maxWidth = (int) $this->params->get('max_width', 1280);
-        $quality  = (int) $this->params->get('quality', 80);
-        $debug    = (bool) $this->params->get('debug_mode', 0);
-
-        // Optimized Regex: handles src, href, data-thumb, and url()
+        // Use a callback for cleaner logic flow
         $regex = '/(src|href|data-thumb|url)\s*[=:]\s*(["\'(])([^"\'\)]+\.(jpe?g|png))\2/i';
-        
-        $newBody = preg_replace_callback($regex, function($matches) use ($maxWidth, $quality, $debug) {
-            $fullMatch = $matches[0];
-            $imagePath = $matches[3];
+        $app->setBody(preg_replace_callback($regex, [$this, 'replaceImageMatch'], $body));
+    }
 
-            // Skip if already in cache
-            if (strpos($imagePath, $this->cacheDir) !== false) {
+    // --- REPLACEMENT LOGIC ---
+
+    /**
+     * This handles an individual regex match. 
+     * Smaller, focused, and easier to debug.
+     */
+    private function replaceImageMatch($matches)
+    {
+        $fullMatch = $matches[0];
+        $originalUrl = $matches[3];
+
+        if (strpos($originalUrl, $this->cacheDir) !== false) return $fullMatch;
+
+        $localRelPath = $this->resolveLocalPath($originalUrl);
+        $fullSourcePath = JPATH_SITE . '/' . $localRelPath;
+
+        if (!file_exists($fullSourcePath)) return $fullMatch;
+
+        $webpRelPath = $this->generateWebpPath($localRelPath);
+        $fullWebpPath = JPATH_SITE . '/' . $webpRelPath;
+
+        // Ensure file exists or create it
+        if (!file_exists($fullWebpPath)) {
+            $success = $this->processImage(
+                $fullSourcePath, 
+                $fullWebpPath, 
+                (int) $this->params->get('max_width', 1280), 
+                (int) $this->params->get('quality', 80)
+            );
+
+            if (!$success) {
+                if ($this->params->get('debug_mode')) $this->logError("Fehler: " . $localRelPath);
                 return $fullMatch;
             }
+        }
 
-            // Resolve path
-            $localRelPath = ltrim(parse_url($imagePath, PHP_URL_PATH), '/');
-            $baseFolder   = trim(Uri::base(true), '/');
-            
-            if ($baseFolder && strpos($localRelPath, $baseFolder . '/') === 0) {
-                $localRelPath = substr($localRelPath, strlen($baseFolder) + 1);
-            }
-
-            $fullPath = JPATH_SITE . '/' . $localRelPath;
-
-            if (file_exists($fullPath)) {
-                $pathInsideImages = str_replace('images/', '', $localRelPath);
-                $webpRelPath      = $this->cacheDir . '/' . preg_replace('/\.(jpe?g|png)$/i', '.webp', $pathInsideImages);
-                $webpFullPath     = JPATH_SITE . '/' . $webpRelPath;
-
-                if (!file_exists($webpFullPath)) {
-                    if (!$this->processImage($fullPath, $webpFullPath, $maxWidth, $quality)) {
-                        if ($debug) $this->logError("Konvertierungsfehler: " . $localRelPath);
-                        return $fullMatch;
-                    }
-                }
-
-                $newUrl = Uri::base(true) . '/' . $webpRelPath;
-                return str_replace($imagePath, $newUrl, $fullMatch);
-            }
-
-            return $fullMatch;
-        }, $body);
-
-        $app->setBody($newBody);
+        return str_replace($originalUrl, Uri::base(true) . '/' . $webpRelPath, $fullMatch);
     }
+
+    // --- PURE HELPER FUNCTIONS (Very easy to test) ---
+
+    /**
+     * Converts a URL/URI to a local relative path.
+     */
+    public function resolveLocalPath($url)
+    {
+        $path = ltrim(parse_url($url, PHP_URL_PATH), '/');
+        $base = trim(Uri::base(true), '/');
+        
+        if ($base && strpos($path, $base . '/') === 0) {
+            $path = substr($path, strlen($base) + 1);
+        }
+        return $path;
+    }
+
+    /**
+     * Creates the destination path string for the WebP file.
+     */
+    public function generateWebpPath($localRelPath)
+    {
+        $internalPath = str_replace('images/', '', $localRelPath);
+        return $this->cacheDir . '/' . preg_replace('/\.(jpe?g|png)$/i', '.webp', $internalPath);
+    }
+
+    // --- IMAGE PROCESSING ENGINE ---
 
     private function processImage($source, $destination, $maxWidth, $quality) 
     {
         $dir = dirname($destination);
-        if (!is_dir($dir) && !Folder::create($dir)) {
-            return false;
-        }
+        if (!is_dir($dir) && !Folder::create($dir)) return false;
         
         $info = getimagesize($source);
         if (!$info) return false;
 
-        $img = ($info['mime'] == 'image/jpeg') ? imagecreatefromjpeg($source) : imagecreatefrompng($source);
+        $img = $this->createImageResource($source, $info['mime']);
         if (!$img) return false;
 
-        // Correct orientation for JPEG
-        if ($info['mime'] == 'image/jpeg' && function_exists('exif_read_data')) {
-            $exif = @exif_read_data($source);
-            if (!empty($exif['Orientation'])) {
-                switch ($exif['Orientation']) {
-                    case 3: $img = imagerotate($img, 180, 0); break;
-                    case 6: $img = imagerotate($img, -90, 0); break;
-                    case 8: $img = imagerotate($img, 90, 0); break;
-                }
-            }
+        $img = $this->handleOrientation($img, $source, $info['mime']);
+        $img = $this->handleTransparency($img, $info['mime']);
+
+        $w = imagesx($img);
+        if ($w > $maxWidth) {
+            $img = $this->resizeImage($img, $maxWidth);
         }
 
-        // Handle PNG transparency
-        if ($info['mime'] == 'image/png') {
+        $success = imagewebp($img, $destination, $quality);
+        imagedestroy($img);
+        
+        return $success;
+    }
+
+    private function createImageResource($source, $mime)
+    {
+        return ($mime == 'image/jpeg') ? imagecreatefromjpeg($source) : imagecreatefrompng($source);
+    }
+
+    private function handleOrientation($img, $source, $mime)
+    {
+        if ($mime !== 'image/jpeg' || !function_exists('exif_read_data')) return $img;
+
+        $exif = @exif_read_data($source);
+        if (empty($exif['Orientation'])) return $img;
+
+        switch ($exif['Orientation']) {
+            case 3: return imagerotate($img, 180, 0);
+            case 6: return imagerotate($img, -90, 0);
+            case 8: return imagerotate($img, 90, 0);
+        }
+        return $img;
+    }
+
+    private function handleTransparency($img, $mime)
+    {
+        if ($mime == 'image/png') {
             imagepalettetotruecolor($img);
             imagealphablending($img, true);
             imagesavealpha($img, true);
         }
-
-        $w = imagesx($img);
-        if ($w > $maxWidth) {
-            $h = imagesy($img);
-            $newH = floor($h * ($maxWidth / $w));
-            $tmp = imagecreatetruecolor($maxWidth, $newH);
-            imagealphablending($tmp, false);
-            imagesavealpha($tmp, true);
-            imagecopyresampled($tmp, $img, 0, 0, 0, 0, $maxWidth, $newH, $w, $h);
-            $success = imagewebp($tmp, $destination, $quality);
-            imagedestroy($tmp);
-        } else {
-            $success = imagewebp($img, $destination, $quality);
-        }
-
-        imagedestroy($img);
-        return $success;
+        return $img;
     }
+
+    private function resizeImage($img, $maxWidth)
+    {
+        $w = imagesx($img);
+        $h = imagesy($img);
+        $newH = floor($h * ($maxWidth / $w));
+        
+        $tmp = imagecreatetruecolor($maxWidth, $newH);
+        imagealphablending($tmp, false);
+        imagesavealpha($tmp, true);
+        imagecopyresampled($tmp, $img, 0, 0, 0, 0, $maxWidth, $newH, $w, $h);
+        
+        imagedestroy($img); // Free old resource
+        return $tmp;
+    }
+
+    // --- SYSTEM UTILITIES ---
 
     private function clearWebpFiles() 
     {
@@ -180,7 +195,6 @@ class PlgSystemWebpconverter extends CMSPlugin
             $fileCount = count($files);
             Folder::delete($cachePath);
         }
-
         return $fileCount;
     }
 
@@ -189,9 +203,7 @@ class PlgSystemWebpconverter extends CMSPlugin
         $path = JPATH_SITE . '/' . $this->cacheDir;
         if (!is_dir($path)) return;
 
-        $files = Folder::files($path, '\.webp$', true, true);
-        $count = count($files);
-
+        $count = count(Folder::files($path, '\.webp$', true, true));
         if ($count > 0) {
             Factory::getApplication()->enqueueMessage("📊 <strong>WebP Optimizer:</strong> $count Bilder im Cache.", 'info');
         }
